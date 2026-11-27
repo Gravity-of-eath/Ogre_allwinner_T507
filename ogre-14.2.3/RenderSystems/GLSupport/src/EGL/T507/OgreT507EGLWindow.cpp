@@ -99,6 +99,21 @@ T507EGLWindow::T507EGLWindow(T507EGLSupport* glsupport) : EGLWindow(glsupport)
     mEglSurface = EGL_NO_SURFACE;
     mEglConfig = nullptr;
     mIsExternal = false;
+
+    // 初始化离屏渲染状态
+    mOffscreenEnabled = false;
+    mOffscreenUseFboTexture = false;
+    mOffscreenExternal = false;
+    mOffscreenFbo = 0;
+    mOffscreenColorTex = 0;
+    mOffscreenDepthStencilRb = 0;
+    mOffscreenWidth = 0;
+    mOffscreenHeight = 0;
+    mOffscreenColorFormat = GL_RGBA;
+    mOwnColorTex = false;
+    mOwnFbo = false;
+    mOwnDepthRb = false;
+    mFrameSerial = 0;
 }
 
 void T507EGLWindow::destroy()
@@ -109,6 +124,20 @@ void T507EGLWindow::destroy()
     mClosed = true;
     mActive = false;
     printf("*****************************T507EGLWindow %d***********************************\n", __LINE__);
+
+    destroyOffscreenTarget();
+
+    if (mIsExternalGLControl)
+    {
+        // currentGLContext 模式：EGL display/surface/context 由宿主拥有，不接管销毁
+        if (mContext)
+        {
+            delete mContext;
+            mContext = nullptr;
+        }
+        printf("*****************************T507EGLWindow %d (external) ********\n", __LINE__);
+        return;
+    }
 
     if (mContext)
     {
@@ -128,7 +157,22 @@ void T507EGLWindow::destroy()
 void T507EGLWindow::swapBuffers()
 {
     // printf("T507EGLWindow::swapBuffers\n");
-    mContext->setCurrent();
+    if (mContext) mContext->setCurrent();
+
+    if (mOffscreenUseFboTexture)
+    {
+        // FBO 模式下不需要真正的 eglSwapBuffers，仅完成当前帧并准备下一帧
+        endOffscreenFrame();
+        beginOffscreenFrame();
+        return;
+    }
+
+    if (mIsExternalGLControl)
+    {
+        // currentGLContext 模式：宿主拥有 surface，不接管 swap
+        return;
+    }
+
     if (eglSwapBuffers(mEglDisplay, mEglSurface) == EGL_FALSE)
     {
         EGL_CHECK_ERROR
@@ -141,6 +185,53 @@ void T507EGLWindow::create(const String& name, uint width, uint height, bool ful
 {
     printf("*****************************T507EGLWindow %d***********************************\n", __LINE__);
     mName = name;
+    mOffscreenEnabled = false;
+
+    // currentGLContext: 复用调用方已经准备好的 EGL display/surface/context，
+    // 不再 eglInitialize / eglCreateContext / eglMakeCurrent。
+    // 这样 OGRE 与宿主（如 AWTK）共享同一个 GL 名称空间，FBO/VAO 也直接通用。
+    if (miscParams)
+    {
+        auto opt = miscParams->find("currentGLContext");
+        if (opt != miscParams->end() && StringConverter::parseBool(opt->second))
+        {
+            ::EGLContext eglctx = eglGetCurrentContext();
+            if (!eglctx)
+            {
+                OGRE_EXCEPT(Exception::ERR_RENDERINGAPI_ERROR,
+                            "currentGLContext was specified with no current GL context",
+                            "T507EGLWindow::create");
+            }
+            mEglDisplay  = eglGetCurrentDisplay();
+            mEglSurface  = eglGetCurrentSurface(EGL_DRAW);
+            mEglConfig   = nullptr;
+            mIsExternalGLControl = true;
+            mWidth  = width;
+            mHeight = height;
+
+            mContext = createEGLContext(eglctx);
+            mContext->setCurrent();
+
+            // offScreen 仍按需建立离屏 FBO/纹理（或外部 FBO）
+            auto opt2 = miscParams->find("offScreen");
+            if (opt2 != miscParams->end() && StringConverter::parseBool(opt2->second))
+            {
+                mOffscreenEnabled = true;
+                initOffscreenTarget(miscParams, width, height);
+                if (mOffscreenUseFboTexture)
+                {
+                    beginOffscreenFrame();
+                }
+            }
+
+            mActive    = true;
+            mClosed    = false;
+            mAutoUpdate = true;
+            printf("T507EGLWindow: using currentGLContext, w=%u h=%u\n", width, height);
+            return;
+        }
+    }
+
     int cache_width = 0;
     int cache_height = 0;
     egl_devices_fb_context_t* ctx = &fb_context;
@@ -197,6 +288,7 @@ void T507EGLWindow::create(const String& name, uint width, uint height, bool ful
 
         if ((opt = miscParams->find("offScreen")) != end && StringConverter::parseBool(opt->second))
         {
+            mOffscreenEnabled = true;
             EGLint surfaceAttribs[] = {EGL_WIDTH, static_cast<EGLint>(width), EGL_HEIGHT, static_cast<EGLint>(height),
                                        EGL_NONE};
             ctx->eglsurface = eglCreatePbufferSurface(ctx->egldisplay, ctx->eglconfig, surfaceAttribs);
@@ -219,6 +311,16 @@ void T507EGLWindow::create(const String& name, uint width, uint height, bool ful
 
     // assert(eglGetError() == EGL_SUCCESS);
     eglMakeCurrent(ctx->egldisplay, ctx->eglsurface, ctx->eglsurface, ctx->eglcontext);
+
+    // 初始化离屏渲染目标 (V1)
+    if (mOffscreenEnabled && miscParams)
+    {
+        initOffscreenTarget(miscParams, width, height);
+        if (mOffscreenUseFboTexture)
+        {
+            beginOffscreenFrame();
+        }
+    }
     // assert(eglGetError() == EGL_SUCCESS);
     glEnable(GL_BLEND);
     // glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -237,6 +339,199 @@ void T507EGLWindow::create(const String& name, uint width, uint height, bool ful
     mClosed = false;
     mAutoUpdate = true;
     EGLWindow::setVSyncEnabled(true);
+}
+
+void T507EGLWindow::initOffscreenTarget(const NameValuePairList* miscParams, uint width, uint height)
+{
+    NameValuePairList::const_iterator opt;
+    NameValuePairList::const_iterator end = miscParams->end();
+
+    // 解析参数
+    String target = "pbuffer";
+    if ((opt = miscParams->find("offScreenTarget")) != end) {
+        target = opt->second;
+    }
+
+    if (target == "fboTexture") {
+        mOffscreenUseFboTexture = true;
+        mOffscreenWidth = width;
+        mOffscreenHeight = height;
+
+        // 检查是否使用外部 FBO
+        bool wantExternal = false;
+        if ((opt = miscParams->find("fboExternal")) != end) {
+            wantExternal = StringConverter::parseBool(opt->second);
+        }
+
+        if (wantExternal) {
+            // 外部 FBO 模式：可在 miscParams 直接传入 externalFboId / externalColorTexId 一步到位，
+            // 也可以保持空，等待后续调用 setExternalFbo() 传入。
+            mOffscreenExternal = true;
+            mOffscreenFbo = 0;
+            mOffscreenColorTex = 0;
+            mOwnFbo = false;
+            mOwnColorTex = false;
+
+            if ((opt = miscParams->find("externalFboId")) != end) {
+                mOffscreenFbo = (GLuint)StringConverter::parseUnsignedInt(opt->second);
+            }
+            if ((opt = miscParams->find("externalColorTexId")) != end) {
+                mOffscreenColorTex = (GLuint)StringConverter::parseUnsignedInt(opt->second);
+            }
+            if ((opt = miscParams->find("externalFboWidth")) != end) {
+                mOffscreenWidth = StringConverter::parseUnsignedInt(opt->second);
+            }
+            if ((opt = miscParams->find("externalFboHeight")) != end) {
+                mOffscreenHeight = StringConverter::parseUnsignedInt(opt->second);
+            }
+
+            printf("Offscreen FBO external mode: fbo=%u tex=%u size=%ux%u\n",
+                   mOffscreenFbo, mOffscreenColorTex, mOffscreenWidth, mOffscreenHeight);
+        } else {
+            // 内部创建模式（V1 原有逻辑）
+            mOffscreenExternal = false;
+
+            // 创建纹理
+            glGenTextures(1, &mOffscreenColorTex);
+            glBindTexture(GL_TEXTURE_2D, mOffscreenColorTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, mOffscreenWidth, mOffscreenHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            mOwnColorTex = true;
+
+            // 创建 FBO
+            glGenFramebuffers(1, &mOffscreenFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, mOffscreenFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mOffscreenColorTex, 0);
+            mOwnFbo = true;
+
+            GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (status != GL_FRAMEBUFFER_COMPLETE)
+            {
+                printf("Error: Offscreen FBO is incomplete (0x%x). Falling back to PBuffer.\n", status);
+                destroyOffscreenTarget();
+                mOffscreenUseFboTexture = false;
+            }
+            else
+            {
+                printf("Offscreen FBO created successfully: TexId=%u, Size=%ux%u\n", mOffscreenColorTex, mOffscreenWidth,
+                       mOffscreenHeight);
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+    }
+}
+
+void T507EGLWindow::destroyOffscreenTarget()
+{
+    if (mOwnFbo && mOffscreenFbo) {
+        glDeleteFramebuffers(1, &mOffscreenFbo);
+    }
+    if (mOwnColorTex && mOffscreenColorTex) {
+        glDeleteTextures(1, &mOffscreenColorTex);
+    }
+    if (mOwnDepthRb && mOffscreenDepthStencilRb) {
+        glDeleteRenderbuffers(1, &mOffscreenDepthStencilRb);
+    }
+
+    mOffscreenFbo = 0;
+    mOffscreenColorTex = 0;
+    mOffscreenDepthStencilRb = 0;
+    mOwnFbo = mOwnColorTex = mOwnDepthRb = false;
+    mOffscreenUseFboTexture = false;
+    mOffscreenEnabled = false;
+}
+
+void T507EGLWindow::beginOffscreenFrame()
+{
+    if (mOffscreenUseFboTexture && mOffscreenFbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, mOffscreenFbo);
+        glViewport(0, 0, mOffscreenWidth, mOffscreenHeight);
+    }
+}
+
+void T507EGLWindow::setExternalFbo(GLuint fboId, uint32 width, uint32 height)
+{
+    // 切换到外部 FBO：先释放可能存在的内部资源，避免泄漏。
+    if (mOwnFbo && mOffscreenFbo) {
+        glDeleteFramebuffers(1, &mOffscreenFbo);
+    }
+    if (mOwnColorTex && mOffscreenColorTex) {
+        glDeleteTextures(1, &mOffscreenColorTex);
+    }
+    if (mOwnDepthRb && mOffscreenDepthStencilRb) {
+        glDeleteRenderbuffers(1, &mOffscreenDepthStencilRb);
+    }
+    mOwnFbo = false;
+    mOwnColorTex = false;
+    mOwnDepthRb = false;
+
+    mOffscreenExternal      = true;
+    mOffscreenUseFboTexture = (fboId != 0);
+    mOffscreenFbo           = fboId;
+    mOffscreenColorTex      = 0;   // 颜色纹理由外部拥有，本类不再管理
+    mOffscreenWidth         = width;
+    mOffscreenHeight        = height;
+    mOffscreenEnabled       = (fboId != 0);
+
+    if (fboId != 0) {
+        beginOffscreenFrame();
+    }
+    printf("setExternalFbo: fbo=%u size=%ux%u\n", fboId, width, height);
+}
+
+void T507EGLWindow::endOffscreenFrame()
+{
+    if (mOffscreenUseFboTexture && mOffscreenFbo)
+    {
+        glFlush(); // V1 同步策略
+        mFrameSerial++;
+    }
+}
+
+bool T507EGLWindow::getLatestOffscreenFrameInfo(OffscreenFrameInfo& out) const
+{
+    if (!mOffscreenUseFboTexture || !mOffscreenColorTex) {
+        return false;
+    }
+    out.width = mOffscreenWidth;
+    out.height = mOffscreenHeight;
+    out.glColorTexId = mOffscreenColorTex;
+    out.frameSerial = mFrameSerial;
+    return true;
+}
+
+void T507EGLWindow::getCustomAttribute(const String& name, void* pData)
+{
+    if (name == "OffscreenFrameInfo")
+    {
+        OffscreenFrameInfo* out = static_cast<OffscreenFrameInfo*>(pData);
+        getLatestOffscreenFrameInfo(*out);
+        return;
+    }
+    else if (name == "OffscreenColorTexId")
+    {
+        *static_cast<uint32*>(pData) = mOffscreenColorTex;
+        return;
+    }
+    else if (name == "OffscreenFrameSerial")
+    {
+        *static_cast<uint64*>(pData) = mFrameSerial;
+        return;
+    }
+    else if (name == "GLFBO")
+    {
+        // GLES2FBOManager::bind() 在窗口目标上查询 GLFBO 决定要绑定的 FBO 句柄。
+        // 离屏 FBO 模式下返回 mOffscreenFbo，确保渲染真正进入离屏纹理；
+        // 否则返回 0（默认 framebuffer）。
+        *static_cast<GLuint*>(pData) = (mOffscreenUseFboTexture ? mOffscreenFbo : 0);
+        return;
+    }
+
+    EGLWindow::getCustomAttribute(name, pData);
 }
 
 } // namespace Ogre

@@ -509,11 +509,11 @@ namespace Ogre {
         else
         {
             // Non-multisampled screen buffer is FBO #1 on iOS, multisampled is yet another,
-            // so give the target ability to influence decision which FBO to use
+            // so give the target ability to influence decision which FBO to use.
+            // 同样允许 Linux/嵌入式端的 RenderWindow 通过 GLFBO 暴露离屏 FBO，
+            // 否则离屏 FBO 模式下会被这里 glBindFramebuffer(0) 解绑。
             GLuint mainfbo = 0;
-#if OGRE_PLATFORM == OGRE_PLATFORM_APPLE_IOS
             target->getCustomAttribute("GLFBO", &mainfbo);
-#endif
             OGRE_CHECK_GL_ERROR(glBindFramebuffer(GL_FRAMEBUFFER, mainfbo));
         }
     }

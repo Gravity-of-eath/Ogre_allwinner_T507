@@ -67,10 +67,33 @@ public:
 
 namespace Ogre
 {
+struct OffscreenFrameInfo {
+    uint32 width;
+    uint32 height;
+    uint32 glColorTexId;
+    uint64 frameSerial;
+};
+
 class _OgreExport T507EGLWindow : public EGLWindow
 {
 private:
     egl_devices_fb_context_t fb_context;
+
+    // 离屏渲染相关状态
+    bool mOffscreenEnabled;
+    bool mOffscreenUseFboTexture;
+    bool mOffscreenExternal;
+    GLuint mOffscreenFbo;
+    GLuint mOffscreenColorTex;
+    GLuint mOffscreenDepthStencilRb;
+    uint32 mOffscreenWidth, mOffscreenHeight;
+    GLenum mOffscreenColorFormat;
+    bool mOwnColorTex, mOwnFbo, mOwnDepthRb;
+    uint64 mFrameSerial;
+
+    // 内部初始化与销毁方法
+    void initOffscreenTarget(const NameValuePairList* miscParams, uint width, uint height);
+    void destroyOffscreenTarget();
 
 public:
     T507EGLWindow(T507EGLSupport* glsupport);
@@ -78,6 +101,22 @@ public:
     void create(const String& name, unsigned int width, unsigned int height, bool fullScreen,
                 const NameValuePairList* miscParams) override;
     void swapBuffers() override;
+
+    // 离屏渲染拦截与查询接口
+    void beginOffscreenFrame();
+    void endOffscreenFrame();
+    bool getLatestOffscreenFrameInfo(OffscreenFrameInfo& out) const;
+    void getCustomAttribute(const String& name, void* pData) override;
+
+    /**
+     * 设置外部 FBO 作为渲染目标（fboExternal 模式）。
+     * 调用后 OGRE 将直接渲染到该 FBO，不再使用内部创建的 FBO/纹理。
+     * 已有的内部 FBO 资源会被释放。
+     * @param fboId  外部 FBO 句柄（如 AWTK 的 offline_fbo）
+     * @param width  FBO 宽度
+     * @param height FBO 高度
+     */
+    void setExternalFbo(GLuint fboId, uint32 width, uint32 height);
 };
 } // namespace Ogre
 
